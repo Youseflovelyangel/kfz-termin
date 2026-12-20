@@ -1,9 +1,13 @@
 name: KFZ Termin Checker
 
 on:
-  schedule:
-    - cron: "*/15 * * * *"
+  # schedule:
+  #   - cron: "*/15 * * * *"
   workflow_dispatch:
+
+concurrency:
+  group: kfz-termin-checker-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check:
@@ -27,7 +31,7 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-          START_URL: "https://termin.hannover.gov.de/"
+          START_URL: "https://hannover.gov.de/termine"
           SERVICE_TEXT: "Erstzulassung eines Neufahrzeugs"
           DATE_FROM: "2026-12-20"
           DATE_TO: "2027-02-28"
