@@ -4,67 +4,89 @@ from datetime import datetime
 import requests
 from playwright.sync_api import sync_playwright
 
-# --- إعداداتك الخاصة (عدّلها حسب حاجتك) ---
-START_URL = "https://termin.hannover.gov.de/m/kfz/extern/calendar/?uid=c5fa0833-b05c-43f5-a19a-450621f3fc9b&wsid=c65d5da1-3532-4d52-a27a-6c205eb6b7d0&lang=de&set_lang_ui=de&rev=Gol1S#top"
-
-# جزء من نص المعاملة كما يظهر في الصفحة (مثلاً: Zulassung أو Umschreibung أو Saisonkennzeichen)
+START_URL = "https://termin.hannover.gov.de/m/kfz/extern/calendar/?uid="
 SERVICE_KEYWORD = "Zulassung"
+DATE_FROM = "2026-12-20"
+DATE_TO = "2027-12-28"
 
-# نطاق التواريخ المطلوب (بصيغة YYYY-MM-DD)
-DATE_FROM = "2026-12-21"
-DATE_TO   = "2027-12-28"
-# -------------------------------------------
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+CHAT_ID = os.environ.get("CHAT_ID", "").strip()
+TEST_NOTIFY = os.environ.get("TEST_NOTIFY", "0").strip() == "1"
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-CHAT_ID = os.environ["CHAT_ID"]
 
-def send_telegram(text):
+def send_telegram(text: str) -> bool:
+    if not BOT_TOKEN or not CHAT_ID:
+        print("Telegram skipped: BOT_TOKEN or CHAT_ID is missing.")
+        return False
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    requests.post(url, data={"chat_id": CHAT_ID, "text": text})
+    try:
+        r = requests.post(
+            url,
+            data={"chat_id": CHAT_ID, "text": text},
+            timeout=15,
+        )
+        print(f"Telegram status={r.status_code} body={r.text[:300]}")
+        return r.ok
+    except Exception as exc:
+        print(f"Telegram error: {exc}")
+        return False
 
-def is_in_range(date_str):
-    # يحول صيغة DD.MM.YYYY الألمانية إلى تاريخ ويقارنها
+
+def is_in_range(date_str: str) -> bool:
     dt = datetime.strptime(date_str, "%d.%m.%Y").date()
     d_from = datetime.strptime(DATE_FROM, "%Y-%m-%d").date()
     d_to = datetime.strptime(DATE_TO, "%Y-%m-%d").date()
     return d_from <= dt <= d_to
 
-def main():
+
+def main() -> None:
+    found_dates = []
+    visible_dates = []
+
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page(locale="de-DE")
         page.goto(START_URL, wait_until="networkidle", timeout=60000)
         page.wait_for_timeout(2000)
 
-        # إذا رجعنا لصفحة اختيار المعاملة والعدد
         if page.locator("text=Weiter").count() > 0:
-            # يبحث عن المعاملة ويختار 1 (أو يضغط +)
-            row = page.locator(f"tr:has-text('{SERVICE_KEYWORD}'), div:has-text('{SERVICE_KEYWORD}')").first
+            row = page.locator(f"tr:has-text('{SERVICE_KEYWORD}')")
             if row.count() > 0:
-                if row.locator("select").count() > 0:
-                    row.locator("select").first.select_option("1")
-                elif row.locator("button:has-text('+')").count() > 0:
-                    row.locator("button:has-text('+')").first.click()
+                first_row = row.first
+                if first_row.locator("select").count() > 0:
+                    first_row.locator("select").first.select_option("1")
+                elif first_row.locator("button:has-text('+')").count() > 0:
+                    first_row.locator("button:has-text('+')").first.click()
 
-            # يضغط زر Weiter للانتقال للتقويم
-            page.locator("button:has-text('Weiter'), input[value*='Weiter']").first.click()
-            page.wait_for_load_state("networkidle")
-            page.wait_for_timeout(3000)
+            weiter = page.locator("button:has-text('Weiter'), input[value*='Weiter']")
+            if weiter.count() > 0:
+                weiter.first.click()
+                page.wait_for_load_state("networkidle", timeout=60000)
+                page.wait_for_timeout(3000)
 
-        # يقرأ كل النصوص في صفحة التقويم للبحث عن تواريخ بصيغة DD.MM.YYYY
         body_text = page.inner_text("body")
-        found_dates = sorted(set(re.findall(r"\b\d{2}\.\d{2}\.202\d\b", body_text)))
-        matching = [d for d in found_dates if is_in_range(d)]
-
-        # حفظ لقطة شاشة للتأكد من أن السكربت وصل للصفحة الصحيحة
         page.screenshot(path="last_check.png", full_page=True)
         browser.close()
 
-        if matching:
-            msg = "✅ لقينا مواعيد متاحة في KFZ Hannover ضمن التاريخ المطلوب:\n" + "\n".join(matching)
-            send_telegram(msg)
-        else:
-            print("لا توجد مواعيد ضمن النطاق. التواريخ الظاهرة:", found_dates)
+    visible_dates = sorted(set(re.findall(r"\b\d{2}\.\d{2}\.\d{4}\b", body_text)))
+    found_dates = [d for d in visible_dates if is_in_range(d)]
+
+    print(f"{found_dates} : لا توجد مواعيد ضمن النطاق. التواريخ الظاهرة {len(visible_dates)} -> {visible_dates[:15]}")
+
+    if found_dates:
+        msg = (
+            f"KFZ Hannover Termin ({SERVICE_KEYWORD})\n"
+            f"مواعيد ضمن النطاق ({DATE_FROM} إلى {DATE_TO}):\n"
+            + "\n".join(found_dates)
+        )
+        send_telegram(msg)
+    elif TEST_NOTIFY:
+        msg = (
+            f"Test KFZ Hannover Termin\n"
+            f"لا توجد مواعيد ضمن النطاق. التواريخ الظاهرة: {visible_dates[:10]}"
+        )
+        send_telegram(msg)
+
 
 if __name__ == "__main__":
     main()
