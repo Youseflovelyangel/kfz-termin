@@ -11,7 +11,7 @@ DATE_TO = "2027-12-28"
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
-TEST_NOTIFY = os.environ.get("TEST_NOTIFY", "0").strip() == "1"
+TEST_NOTIFY = os.environ.get("TEST_NOTIFY", "1").strip() == "1"
 
 
 def send_telegram(text: str) -> bool:
