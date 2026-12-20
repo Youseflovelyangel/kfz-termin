@@ -9,20 +9,6 @@ from playwright.sync_api import sync_playwright
 PORTAL_URL = "https://hannover.gov.de/termine"
 KFZ_BOOKING_URL = "https://termin.hannover-stadt.de/kfz"
 
-RAW_START_URL = os.environ.get("START_URL", KFZ_BOOKING_URL).strip()
-if (
-    not RAW_START_URL
-    or "uid=" in RAW_START_URL
-    or "wsid=" in RAW_START_URL
-    or "session_expired" in RAW_START_URL
-    or "not_found" in RAW_START_URL
-    or "termin.hannover.gov.de" in RAW_START_URL
-    or RAW_START_URL.rstrip("/") == "https://hannover.gov.de/termine"
-):
-    START_URL = KFZ_BOOKING_URL
-else:
-    START_URL = RAW_START_URL
-
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 TEST_NOTIFY = os.environ.get("TEST_NOTIFY", "0").strip() == "1"
@@ -51,66 +37,80 @@ def is_booking_domain(url: str) -> bool:
     return "termin.hannover-stadt.de" in u or "termin.hannover.gov.de" in u
 
 
-def find_kfz_booking_link(page) -> str | None:
+def dismiss_cookie_or_consent_if_present(page) -> None:
+    for frame in page.frames:
+        for label in ("Akzeptieren", "Alle akzeptieren", "Zustimmen", "OK"):
+            try:
+                btn = frame.get_by_role("button", name=re.compile(label, re.I)).filter(visible=True)
+                if btn.count() > 0:
+                    btn.first.click(timeout=2500)
+                    page.wait_for_timeout(500)
+                    return
+            except Exception:
+                pass
+
+
+def click_kfz_termin_buchen(page):
+    """يكبس فعلياً على زر Termin buchen داخل بطاقة KFZ-Zulassungsstelle في البوابة."""
+    page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(1500)
+    dismiss_cookie_or_consent_if_present(page)
+
     for frame in page.frames:
         base = frame.url or page.url
         try:
-            anchors = frame.locator("a[href]")
-            for i in range(min(anchors.count(), 250)):
-                href = (anchors.nth(i).get_attribute("href") or "").strip()
-                if not href or href.startswith("#") or href.startswith("javascript:"):
+            cards = frame.locator("article, section, li, div").filter(
+                has_text=re.compile(r"KFZ-Zulassungsstelle|KFZ-Zulassungsbehörde", re.I)
+            )
+            for i in range(min(cards.count(), 20)):
+                card = cards.nth(i)
+                btn = card.locator('a:has-text("Termin buchen"), button:has-text("Termin buchen")').filter(visible=True)
+                if btn.count() == 0:
                     continue
-                full = urljoin(base, href)
-                low = full.lower()
-                if "termin.hannover-stadt.de" in low and "kfz" in low:
-                    return full
-        except Exception:
-            pass
-    return None
+                target = btn.first
+                href = (target.get_attribute("href") or "").strip()
+                target.scroll_into_view_if_needed()
 
+                popup_page = None
+                try:
+                    with page.expect_popup(timeout=4000) as pop_info:
+                        target.click(timeout=8000)
+                    popup_page = pop_info.value
+                except Exception:
+                    try:
+                        page.wait_for_load_state("domcontentloaded", timeout=8000)
+                    except Exception:
+                        pass
 
-def recover_to_kfz_booking(page):
-    for _ in range(5):
-        url = page.url
-        body = page.locator("body").inner_text()
+                if popup_page is not None:
+                    popup_page.wait_for_load_state("domcontentloaded", timeout=30000)
+                    popup_page.wait_for_timeout(1500)
+                    print("Opened KFZ popup:", popup_page.url)
+                    return popup_page
 
-        if is_booking_domain(url) and not is_404_page(url, body):
-            if "session_expired" in url or "Sitzung ist abgelaufen" in body:
-                print("Session expired -> reloading KFZ booking URL")
-                page.goto(KFZ_BOOKING_URL, wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(1500)
-                continue
-            return page
+                if is_booking_domain(page.url):
+                    print("Navigated to KFZ booking:", page.url)
+                    return page
 
-        kfz_link = find_kfz_booking_link(page)
-        if kfz_link and kfz_link != url:
-            print("Found KFZ booking link ->", kfz_link)
-            page.goto(kfz_link, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(1500)
-            continue
+                if href and not href.startswith("#") and not href.startswith("javascript:"):
+                    full = urljoin(base, href)
+                    print("Fallback goto KFZ href:", full)
+                    page.goto(full, wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(1500)
+                    return page
+        except Exception as exc:
+            print("Card click err:", exc)
 
-        print("Not on KFZ booking domain -> going to", KFZ_BOOKING_URL)
-        page.goto(KFZ_BOOKING_URL, wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_timeout(1500)
+    print("Fallback direct KFZ URL:", KFZ_BOOKING_URL)
+    page.goto(KFZ_BOOKING_URL, wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(1500)
     return page
 
 
-def dismiss_cookie_or_consent_if_present(frame) -> None:
-    for label in ("Akzeptieren", "Alle akzeptieren", "Zustimmen", "OK"):
-        try:
-            btn = frame.get_by_role("button", name=re.compile(label, re.I)).filter(visible=True)
-            if btn.count() > 0:
-                btn.first.click(timeout=3000)
-                frame.wait_for_timeout(600)
-                return
-        except Exception:
-            pass
-
-
 def find_service_select_in_frame(frame):
-    # 1) ابحث عن label يرتبط مباشرة بـ select عبر for
     labels = frame.locator("label")
-    for i in range(min(labels.count(), 120)):
+    for i in range(min(labels.count(), 140)):
         lbl = labels.nth(i)
         txt = " ".join((lbl.inner_text() or "").split())
         if SERVICE_TEXT.lower() in txt.lower():
@@ -120,9 +120,8 @@ def find_service_select_in_frame(frame):
                 if sel.count() > 0:
                     return sel.first
 
-    # 2) ابحث عن أقرب حاوية صف/عنصر تحتوي النص وselect واحد فقط
     svc_loc = frame.get_by_text(SERVICE_TEXT, exact=False)
-    for i in range(min(svc_loc.count(), 10)):
+    for i in range(min(svc_loc.count(), 12)):
         el = svc_loc.nth(i)
         anc = el.locator(
             "xpath=ancestor::*[self::tr or self::li or self::fieldset or self::div][count(.//select)=1]"
@@ -151,41 +150,23 @@ def pick_option_one(select_box) -> bool:
     return False
 
 
-def dump_step_diagnostics(frame) -> None:
-    try:
-        alerts = frame.locator(
-            '[role="alert"], .alert, .error, .errormsg, .invalid-feedback, .validation-summary-errors, .message'
-        )
-        alert_texts = []
-        for i in range(min(alerts.count(), 12)):
-            t = " ".join((alerts.nth(i).inner_text() or "").split())
-            if t:
-                alert_texts.append(t)
-        if alert_texts:
-            print("ALERTS:", alert_texts)
-
-        selects = frame.locator("select")
-        sel_vals = []
-        for i in range(min(selects.count(), 25)):
-            s = selects.nth(i)
-            v = s.input_value()
-            if v not in ("", "0"):
-                sel_vals.append(f"{s.get_attribute('id')}={v}")
-        print("NON_ZERO_SELECTS:", sel_vals)
-
-        btns = frame.locator("button, input[type='submit'], input[type='button'], a.btn, a[role='button']")
-        btn_info = []
-        for i in range(min(btns.count(), 25)):
-            b = btns.nth(i)
-            txt = " ".join((b.inner_text() or b.get_attribute("value") or "").split())
-            if not txt:
-                continue
-            tag = b.evaluate("el => el.tagName")
-            disabled = b.is_disabled() if tag != "A" else False
-            btn_info.append(f"{txt[:30]}[{tag}](disabled={disabled})")
-        print("BUTTONS:", btn_info)
-    except Exception as exc:
-        print("DIAG_ERR:", exc)
+def wait_for_calendar_step(frame, timeout_ms: int = 15000) -> bool:
+    elapsed = 0
+    step = 500
+    while elapsed < timeout_ms:
+        try:
+            txt = frame.locator("body").inner_text()
+            if (
+                "Auswahl des Termins" in txt
+                or "Tage mit verfügbaren Terminen" in txt
+                or "Keine freien Termine" in txt
+            ):
+                return True
+        except Exception:
+            pass
+        frame.wait_for_timeout(step)
+        elapsed += step
+    return False
 
 
 def select_service_and_continue(page) -> None:
@@ -207,7 +188,7 @@ def select_service_and_continue(page) -> None:
         print("WARN: SERVICE_TEXT or select not found.")
         return
 
-    dismiss_cookie_or_consent_if_present(target_frame)
+    dismiss_cookie_or_consent_if_present(page)
     sel_id = select_box.get_attribute("id")
     print("Chosen select id:", sel_id)
     select_box.scroll_into_view_if_needed()
@@ -218,16 +199,8 @@ def select_service_and_continue(page) -> None:
 
     select_box.dispatch_event("change")
     select_box.evaluate("el => el.dispatchEvent(new Event('input', { bubbles: true }))")
-    page.wait_for_timeout(1200)
+    page.wait_for_timeout(1500)
     print("Selected value after change:", select_box.input_value())
-
-    failed_responses = []
-
-    def on_response(resp):
-        if resp.status >= 400:
-            failed_responses.append(f"{resp.status} {resp.url}")
-
-    page.on("response", on_response)
 
     weiter_candidates = target_frame.locator(
         'button:has-text("Weiter"), input[type="submit"][value*="Weiter"], input[type="button"][value*="Weiter"], a:has-text("Weiter")'
@@ -235,57 +208,40 @@ def select_service_and_continue(page) -> None:
 
     if weiter_candidates.count() == 0:
         print("WARN: Weiter button not found.")
-        dump_step_diagnostics(target_frame)
-        page.remove_listener("response", on_response)
         return
-
-    before_text = target_frame.locator("body").inner_text()
-    moved = False
 
     for idx in range(weiter_candidates.count()):
         btn = weiter_candidates.nth(idx)
         btn.scroll_into_view_if_needed()
         try:
+            if btn.evaluate("el => el.tagName") != "A" and btn.is_disabled():
+                print(f"Weiter[{idx}] is disabled, skipping")
+                continue
             btn.click(timeout=10000)
         except Exception as exc:
             print(f"Weiter[{idx}] click err:", exc)
             continue
 
-        try:
-            page.wait_for_load_state("networkidle", timeout=12000)
-        except Exception:
-            pass
-        page.wait_for_timeout(1800)
+        if wait_for_calendar_step(target_frame, timeout_ms=15000):
+            print(f"REACHED_CALENDAR via button[{idx}]")
+            return
 
-        after_text = target_frame.locator("body").inner_text()
-        if "Auswahl der Dienstleistung" not in after_text or after_text != before_text:
-            print(f"STEP_AFTER_WEITER: changed via button[{idx}]")
-            moved = True
-            break
-
-    page.remove_listener("response", on_response)
-    if failed_responses:
-        print("FAILED_RESPONSES:", failed_responses[:10])
-
-    if not moved:
-        print("WARN: Still on Auswahl der Dienstleistung after Weiter.")
-        dump_step_diagnostics(target_frame)
+    print("WARN: Did not reach Auswahl des Termins after Weiter.")
 
 
-def collect_all_text_and_attrs(page) -> str:
+def collect_visible_text(page) -> str:
     chunks = []
     for frame in page.frames:
         try:
             chunks.append(frame.locator("body").inner_text())
-            chunks.append(frame.content())
         except Exception:
             pass
     return "\n".join(chunks)
 
 
-def extract_dates(raw_blob: str) -> list[str]:
-    found = set(re.findall(r"\b\d{2}\.\d{2}\.\d{4}\b", raw_blob))
-    found.update(re.findall(r"\b\d{4}-\d{2}-\d{2}\b", raw_blob))
+def extract_dates(visible_text: str) -> list[str]:
+    found = set(re.findall(r"\b\d{2}\.\d{2}\.\d{4}\b", visible_text))
+    found.update(re.findall(r"\b\d{4}-\d{2}-\d{2}\b", visible_text))
     parsed = []
     for item in found:
         dt = None
@@ -308,7 +264,7 @@ def extract_dates(raw_blob: str) -> list[str]:
 def main() -> int:
     final_url = ""
     body_text = ""
-    full_blob = ""
+    visible_blob = ""
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -317,20 +273,16 @@ def main() -> int:
         page.set_default_timeout(30000)
 
         try:
-            page.goto(START_URL, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(2000)
-            print("URL after goto:", page.url)
+            active_page = click_kfz_termin_buchen(page)
+            print("URL after entry:", active_page.url)
 
-            page = recover_to_kfz_booking(page)
-            print("URL after entry:", page.url)
+            select_service_and_continue(active_page)
+            print("URL after Weiter:", active_page.url)
 
-            select_service_and_continue(page)
-            print("URL after Weiter:", page.url)
-
-            final_url = page.url
-            body_text = page.locator("body").inner_text()
-            full_blob = collect_all_text_and_attrs(page)
-            print("PAGE_TITLE:", page.title())
+            final_url = active_page.url
+            body_text = active_page.locator("body").inner_text()
+            visible_blob = collect_visible_text(active_page)
+            print("PAGE_TITLE:", active_page.title())
             print("TEXT_HEAD:", " ".join(body_text.split())[:400])
         finally:
             try:
@@ -342,7 +294,11 @@ def main() -> int:
     expired = "session_expired" in final_url or "Sitzung ist abgelaufen" in body_text
     not_found = is_404_page(final_url, body_text)
     on_booking = is_booking_domain(final_url) and not not_found
-    dates = [] if (expired or not on_booking) else extract_dates(full_blob)
+    on_calendar = (
+        "Auswahl des Termins" in visible_blob
+        or "Tage mit verfügbaren Terminen" in visible_blob
+    )
+    dates = [] if (expired or not on_booking or not on_calendar) else extract_dates(visible_blob)
 
     print(f"التواريخ الظاهرة {len(dates)} : {dates}")
     if dates:
@@ -353,6 +309,8 @@ def main() -> int:
         print("Skipped Telegram alert because page returned 404.")
     elif not on_booking:
         print("Skipped Telegram alert because final URL is not booking domain.")
+    elif not on_calendar:
+        print("Skipped Telegram alert because calendar step was not reached.")
     elif TEST_NOTIFY:
         send_telegram("Test KFZ Hannover Termin\nلا توجد مواعيد ضمن النطاق. التواريخ الظاهرة: []")
     return 0
