@@ -27,8 +27,8 @@ jobs:
           CHAT_ID: ${{ secrets.CHAT_ID }}
           START_URL: "https://termin.hannover.gov.de/"
           SERVICE_TEXT: "Erstzulassung eines Neufahrzeugs"
-          DATE_FROM: "2027-12-20"
-          DATE_TO: "2027-03-31"
+          DATE_FROM: ""
+          DATE_TO: ""
           TEST_NOTIFY: "1"
         run: python check.py
 
