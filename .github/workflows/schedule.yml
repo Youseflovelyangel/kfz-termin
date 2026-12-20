@@ -1,40 +1,43 @@
-name: Check KFZ Hannover Termin
+name: KFZ Termin Checker
 
 on:
   schedule:
-    - cron: '0 */3 * * *'  # يشتغل تلقائياً كل 3 ساعات
-  workflow_dispatch:         # يسمح لك بتشغيله يدوياً بأي وقت للتجربة
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
 
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
       - name: Install dependencies
         run: |
-          pip install playwright requests
-          playwright install chromium
+          python -m pip install --upgrade pip
+          pip install requests playwright
+          python -m playwright install --with-deps chromium
 
       - name: Run checker
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-          START_URL: "https://termin.hannover.gov.de/"
+          START_URL: "https://termin.hannover.gov.de/m/kfz/extern/calendar/?uid=c5fa0833-b05c-43f5-a19a-450621f3fc9b&wsid=f09160f3-b48f-4caf-9477-3b829fdaa42a&lang=de"
           SERVICE_TEXT: "Erstzulassung eines Neufahrzeugs"
-          DATE_FROM: ""
-          DATE_TO: ""
+          DATE_FROM: "2026-12-20"
+          DATE_TO: "2027-02-28"
           TEST_NOTIFY: "1"
         run: python check.py
 
-      - name: Upload screenshot for debugging
+      - name: Upload debug screenshot
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: debug-screenshot
           path: last_check.png
+          
