@@ -95,35 +95,48 @@ def recover_to_kfz_booking(page):
     return page
 
 
+def dismiss_cookie_or_consent_if_present(frame) -> None:
+    for label in ("Akzeptieren", "Alle akzeptieren", "Zustimmen", "OK"):
+        try:
+            btn = frame.get_by_role("button", name=re.compile(label, re.I)).filter(visible=True)
+            if btn.count() > 0:
+                btn.first.click(timeout=3000)
+                frame.wait_for_timeout(600)
+                return
+        except Exception:
+            pass
+
+
 def find_service_select_in_frame(frame):
+    # 1) ابحث عن label يرتبط مباشرة بـ select عبر for
+    labels = frame.locator("label")
+    for i in range(min(labels.count(), 120)):
+        lbl = labels.nth(i)
+        txt = " ".join((lbl.inner_text() or "").split())
+        if SERVICE_TEXT.lower() in txt.lower():
+            for_id = (lbl.get_attribute("for") or "").strip()
+            if for_id:
+                sel = frame.locator(f"select#{for_id}, [id='{for_id}']")
+                if sel.count() > 0:
+                    return sel.first
+
+    # 2) ابحث عن أقرب حاوية صف/عنصر تحتوي النص وselect واحد فقط
     svc_loc = frame.get_by_text(SERVICE_TEXT, exact=False)
     for i in range(min(svc_loc.count(), 10)):
         el = svc_loc.nth(i)
-        for_id = el.get_attribute("for")
-        if for_id:
-            by_for = frame.locator(f"#{for_id}")
-            if by_for.count() > 0:
-                return by_for.first
-
         anc = el.locator(
             "xpath=ancestor::*[self::tr or self::li or self::fieldset or self::div][count(.//select)=1]"
         )
         if anc.count() > 0:
             return anc.last.locator("select").first
 
-    target_box = frame.locator(
-        f'xpath=//*[contains(normalize-space(.), "{SERVICE_TEXT}")]'
-        f'/ancestor::*[count(.//select)=1][1]//select[1]'
-    )
-    if target_box.count() > 0:
-        return target_box.first
     return None
 
 
 def pick_option_one(select_box) -> bool:
-    for opt in ("1", 1):
+    for val in ("1", "01"):
         try:
-            select_box.select_option(str(opt))
+            select_box.select_option(value=val)
             return True
         except Exception:
             pass
@@ -132,10 +145,47 @@ def pick_option_one(select_box) -> bool:
     for j in range(options.count()):
         val = (options.nth(j).get_attribute("value") or "").strip()
         lbl = (options.nth(j).inner_text() or "").strip()
-        if val == "1" or lbl.startswith("1"):
+        if val == "1" or lbl == "1" or lbl.startswith("1 "):
             select_box.select_option(value=val if val else None, label=lbl if not val else None)
             return True
     return False
+
+
+def dump_step_diagnostics(frame) -> None:
+    try:
+        alerts = frame.locator(
+            '[role="alert"], .alert, .error, .errormsg, .invalid-feedback, .validation-summary-errors, .message'
+        )
+        alert_texts = []
+        for i in range(min(alerts.count(), 12)):
+            t = " ".join((alerts.nth(i).inner_text() or "").split())
+            if t:
+                alert_texts.append(t)
+        if alert_texts:
+            print("ALERTS:", alert_texts)
+
+        selects = frame.locator("select")
+        sel_vals = []
+        for i in range(min(selects.count(), 25)):
+            s = selects.nth(i)
+            v = s.input_value()
+            if v not in ("", "0"):
+                sel_vals.append(f"{s.get_attribute('id')}={v}")
+        print("NON_ZERO_SELECTS:", sel_vals)
+
+        btns = frame.locator("button, input[type='submit'], input[type='button'], a.btn, a[role='button']")
+        btn_info = []
+        for i in range(min(btns.count(), 25)):
+            b = btns.nth(i)
+            txt = " ".join((b.inner_text() or b.get_attribute("value") or "").split())
+            if not txt:
+                continue
+            tag = b.evaluate("el => el.tagName")
+            disabled = b.is_disabled() if tag != "A" else False
+            btn_info.append(f"{txt[:30]}[{tag}](disabled={disabled})")
+        print("BUTTONS:", btn_info)
+    except Exception as exc:
+        print("DIAG_ERR:", exc)
 
 
 def select_service_and_continue(page) -> None:
@@ -153,16 +203,15 @@ def select_service_and_continue(page) -> None:
             if select_box is not None:
                 break
 
-    if target_frame is None:
-        print("WARN: SERVICE_TEXT not found on page or frames.")
+    if target_frame is None or select_box is None:
+        print("WARN: SERVICE_TEXT or select not found.")
         return
 
-    if select_box is None:
-        print("WARN: Could not find select for SERVICE_TEXT.")
-        return
-
-    print("Chosen select id:", select_box.get_attribute("id"))
+    dismiss_cookie_or_consent_if_present(target_frame)
+    sel_id = select_box.get_attribute("id")
+    print("Chosen select id:", sel_id)
     select_box.scroll_into_view_if_needed()
+
     if not pick_option_one(select_box):
         print("WARN: Could not select 1 for SERVICE_TEXT.")
         return
@@ -170,18 +219,57 @@ def select_service_and_continue(page) -> None:
     select_box.dispatch_event("change")
     select_box.evaluate("el => el.dispatchEvent(new Event('input', { bubbles: true }))")
     page.wait_for_timeout(1200)
+    print("Selected value after change:", select_box.input_value())
 
-    weiter = target_frame.locator(
-        'button:has-text("Weiter"), input[type="submit"][value*="Weiter"], a:has-text("Weiter")'
-    ).filter(visible=True).first
-    if weiter.count() > 0:
-        weiter.scroll_into_view_if_needed()
-        weiter.click()
+    failed_responses = []
+
+    def on_response(resp):
+        if resp.status >= 400:
+            failed_responses.append(f"{resp.status} {resp.url}")
+
+    page.on("response", on_response)
+
+    weiter_candidates = target_frame.locator(
+        'button:has-text("Weiter"), input[type="submit"][value*="Weiter"], input[type="button"][value*="Weiter"], a:has-text("Weiter")'
+    ).filter(visible=True)
+
+    if weiter_candidates.count() == 0:
+        print("WARN: Weiter button not found.")
+        dump_step_diagnostics(target_frame)
+        page.remove_listener("response", on_response)
+        return
+
+    before_text = target_frame.locator("body").inner_text()
+    moved = False
+
+    for idx in range(weiter_candidates.count()):
+        btn = weiter_candidates.nth(idx)
+        btn.scroll_into_view_if_needed()
         try:
-            page.wait_for_load_state("networkidle", timeout=15000)
+            btn.click(timeout=10000)
+        except Exception as exc:
+            print(f"Weiter[{idx}] click err:", exc)
+            continue
+
+        try:
+            page.wait_for_load_state("networkidle", timeout=12000)
         except Exception:
             pass
-        page.wait_for_timeout(1500)
+        page.wait_for_timeout(1800)
+
+        after_text = target_frame.locator("body").inner_text()
+        if "Auswahl der Dienstleistung" not in after_text or after_text != before_text:
+            print(f"STEP_AFTER_WEITER: changed via button[{idx}]")
+            moved = True
+            break
+
+    page.remove_listener("response", on_response)
+    if failed_responses:
+        print("FAILED_RESPONSES:", failed_responses[:10])
+
+    if not moved:
+        print("WARN: Still on Auswahl der Dienstleistung after Weiter.")
+        dump_step_diagnostics(target_frame)
 
 
 def collect_all_text_and_attrs(page) -> str:
@@ -243,7 +331,7 @@ def main() -> int:
             body_text = page.locator("body").inner_text()
             full_blob = collect_all_text_and_attrs(page)
             print("PAGE_TITLE:", page.title())
-            print("TEXT_HEAD:", " ".join(body_text.split())[:350])
+            print("TEXT_HEAD:", " ".join(body_text.split())[:400])
         finally:
             try:
                 page.screenshot(path="last_check.png", full_page=True)
