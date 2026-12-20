@@ -7,11 +7,11 @@ from playwright.sync_api import sync_playwright
 
 START_URL = os.environ.get(
     "START_URL",
-    "https://termin.hannover.gov.de/m/kfz/extern/calendar/?uid=c5fa0833-b05c-43f5-a19a-450621f3fc9b&wsid=f09160f3-b48f-4caf-9477-3b829fdaa42a&lang=de",
+    "https://termin.hannover.gov.de/",
 ).strip()
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
-TEST_NOTIFY = os.environ.get("TEST_NOTIFY", "1").strip() == "1"
+TEST_NOTIFY = os.environ.get("TEST_NOTIFY", "0").strip() == "1"
 DATE_FROM = os.environ.get("DATE_FROM", "").strip()
 DATE_TO = os.environ.get("DATE_TO", "").strip()
 SERVICE_TEXT = os.environ.get("SERVICE_TEXT", "Erstzulassung eines Neufahrzeugs").strip()
@@ -26,20 +26,45 @@ def send_telegram(text: str) -> None:
     print(f"Telegram status={resp.status_code} body={resp.text}")
 
 
-def dump_selects(page) -> None:
-    sels = page.locator("select")
-    print(f"[main] selects count={sels.count()}")
-    for idx in range(min(sels.count(), 25)):
-        s = sels.nth(idx)
-        sid = s.get_attribute("id") or ""
-        sname = s.get_attribute("name") or ""
-        near = ""
-        try:
-            near = s.locator("xpath=ancestor::*[self::tr or self::li or self::div][1]").inner_text()
-            near = " ".join(near.split())[:110]
-        except Exception:
-            pass
-        print(f"  select[{idx}] id={sid} name={sname} near={near}")
+def recover_from_session_or_portal(page) -> None:
+    for _ in range(3):
+        body = page.locator("body").inner_text()
+        url = page.url
+
+        if "session_expired" in url or "Sitzung ist abgelaufen" in body:
+            print("Session expired -> clicking Neuen Termin buchen")
+            btn = page.locator(
+                'a:has-text("Neuen Termin buchen"), button:has-text("Neuen Termin buchen")'
+            ).first
+            if btn.count() > 0:
+                btn.click()
+                page.wait_for_load_state("domcontentloaded", timeout=30000)
+                page.wait_for_timeout(1500)
+                continue
+            page.goto("https://termin.hannover.gov.de/", wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(1500)
+            continue
+
+        if "KFZ-Zulassungsstelle" in body and "Termin buchen" in body and "Auswahl der Dienstleistung" not in body:
+            print("On portal card -> clicking Termin buchen")
+            card = page.locator("div, article, section").filter(has_text="KFZ-Zulassungsstelle").first
+            btn = card.locator('a:has-text("Termin buchen"), button:has-text("Termin buchen")').first
+            if btn.count() == 0:
+                btn = page.locator('a:has-text("Termin buchen"), button:has-text("Termin buchen")').first
+            with page.context.expect_page(timeout=8000) as new_page_info:
+                try:
+                    btn.click()
+                    new_pg = new_page_info.value
+                    new_pg.wait_for_load_state("domcontentloaded", timeout=30000)
+                    return new_pg
+                except Exception:
+                    pass
+            page.wait_for_load_state("domcontentloaded", timeout=30000)
+            page.wait_for_timeout(1500)
+            continue
+
+        break
+    return page
 
 
 def find_service_select(page):
@@ -85,33 +110,11 @@ def pick_option_one(select_box) -> bool:
     return False
 
 
-def collect_alerts(page) -> list[str]:
-    selectors = [
-        '[role="alert"]',
-        ".error",
-        ".alert",
-        ".errormsg",
-        ".validation",
-        ".ui-state-error",
-        ".message-error",
-    ]
-    found = []
-    for sel in selectors:
-        texts = page.locator(sel).all_inner_texts()
-        for t in texts:
-            cleaned = " ".join((t or "").split())
-            if cleaned and cleaned not in found:
-                found.append(cleaned)
-    return found
-
-
 def select_service_and_continue(page) -> None:
     body_text = page.locator("body").inner_text()
     if SERVICE_TEXT not in body_text:
-        print("WARN: SERVICE_TEXT not found in body_text; checking if already on Termin.")
+        print("WARN: SERVICE_TEXT not found on page.")
         return
-
-    dump_selects(page)
 
     select_box = find_service_select(page)
     if select_box is None:
@@ -126,51 +129,26 @@ def select_service_and_continue(page) -> None:
     select_box.evaluate("el => el.dispatchEvent(new Event('input', { bubbles: true }))")
     page.wait_for_timeout(1200)
 
-    try:
-        print("Selected value for service:", select_box.input_value())
-    except Exception:
-        pass
-
     weiter = page.locator(
         'button:has-text("Weiter"), input[type="submit"][value*="Weiter"], a:has-text("Weiter")'
     ).filter(visible=True).first
     weiter.wait_for(state="visible", timeout=15000)
     weiter.scroll_into_view_if_needed()
-    print("Weiter disabled attr:", weiter.get_attribute("disabled"))
-
-    before_url = page.url
-    before_text = page.locator("body").inner_text()
-
     weiter.click()
 
-    changed = False
-    for _ in range(20):
-        page.wait_for_timeout(1000)
-        cur_url = page.url
-        cur_text = page.locator("body").inner_text()
-        if cur_url != before_url or (
-            "Auswahl der Dienstleistung" not in cur_text and cur_text != before_text
-        ):
-            changed = True
-            break
-
-    if not changed:
-        print("WARN: Still on Auswahl der Dienstleistung after clicking Weiter; trying fallback click.")
-        try:
-            weiter.click(force=True)
-            page.wait_for_timeout(3000)
-        except Exception as exc:
-            print("Fallback click error:", exc)
-
-        alerts = collect_alerts(page)
-        if alerts:
-            print("PAGE_ALERTS:", alerts[:5])
+    try:
+        page.wait_for_function(
+            "() => !document.body.innerText.includes('Auswahl der Dienstleistung')",
+            timeout=15000,
+        )
+    except Exception:
+        print("WARN: Still on Auswahl der Dienstleistung after clicking Weiter")
 
     try:
         page.wait_for_load_state("networkidle", timeout=15000)
     except Exception:
         pass
-    page.wait_for_timeout(1000)
+    page.wait_for_timeout(1500)
 
 
 def extract_dates(text: str) -> list[str]:
@@ -206,6 +184,11 @@ def main() -> int:
         page.wait_for_timeout(1500)
         print("URL after goto:", page.url)
 
+        res = recover_from_session_or_portal(page)
+        if res is not None:
+            page = res
+        print("URL after entry:", page.url)
+
         try:
             select_service_and_continue(page)
             print("URL after Weiter:", page.url)
@@ -217,13 +200,17 @@ def main() -> int:
 
         body_text = page.locator("body").inner_text()
         print("TEXT_HEAD:", " ".join(body_text.split())[:350])
-        dates = extract_dates(body_text)
         page.screenshot(path="last_check.png", full_page=True)
         browser.close()
+
+    expired = "session_expired" in page.url or "Sitzung ist abgelaufen" in body_text
+    dates = [] if expired else extract_dates(body_text)
 
     print(f"التواريخ الظاهرة {len(dates)} : {dates}")
     if dates:
         send_telegram(f"مواعيد متاحة ({SERVICE_TEXT}):\n" + "\n".join(dates))
+    elif expired:
+        print("Skipped Telegram alert because session expired.")
     elif TEST_NOTIFY:
         send_telegram("Test KFZ Hannover Termin\nلا توجد مواعيد ضمن النطاق. التواريخ الظاهرة: []")
     return 0
