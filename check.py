@@ -62,4 +62,122 @@ def pick_option_one(select_box) -> bool:
 
 def select_service_and_continue(page) -> None:
     body_text = page.locator("body").inner_text()
-    if SERVICE_TEXT not in body
+    if SERVICE_TEXT not in body_text:
+        print("WARN: SERVICE_TEXT not found in body_text; checking if already on Termin.")
+        return
+
+    dump_selects(page)
+
+    target_box = page.locator(
+        f'xpath=//*[contains(normalize-space(.), "{SERVICE_TEXT}")]'
+        f'/ancestor::*[count(.//select)=1][1]//select[1]'
+    )
+
+    if target_box.count() > 0:
+        select_box = target_box.first
+    else:
+        candidates = page.locator("tr, li, article, section, div, label").filter(has_text=SERVICE_TEXT)
+        select_box = None
+        best_len = 10**9
+        for i in range(min(candidates.count(), 100)):
+            cand = candidates.nth(i)
+            s = cand.locator("select")
+            if s.count() == 1:
+                tlen = len(" ".join((cand.inner_text() or "").split()))
+                if tlen < best_len:
+                    best_len = tlen
+                    select_box = s.first
+        if select_box is None:
+            raise RuntimeError(f"Could not find exact select for {SERVICE_TEXT}")
+
+    select_box.scroll_into_view_if_needed()
+    if not pick_option_one(select_box):
+        raise RuntimeError(f"Could not select 1 for {SERVICE_TEXT}")
+
+    select_box.dispatch_event("change")
+    select_box.evaluate("el => el.dispatchEvent(new Event('input', { bubbles: true }))")
+    page.wait_for_timeout(1200)
+
+    try:
+        print("Selected value for service:", select_box.input_value())
+    except Exception:
+        pass
+
+    weiter = page.locator(
+        'button:has-text("Weiter"), input[type="submit"][value*="Weiter"], a:has-text("Weiter")'
+    ).first
+    weiter.wait_for(state="visible", timeout=15000)
+    weiter.scroll_into_view_if_needed()
+    print("Weiter disabled attr:", weiter.get_attribute("disabled"))
+    weiter.click()
+
+    try:
+        page.wait_for_function(
+            "() => !document.body.innerText.includes('Auswahl der Dienstleistung')",
+            timeout=15000,
+        )
+    except Exception:
+        print("WARN: Still on Auswahl der Dienstleistung after clicking Weiter")
+
+    page.wait_for_load_state("networkidle", timeout=30000)
+    page.wait_for_timeout(1500)
+
+
+def extract_dates(text: str) -> list[str]:
+    found = set(re.findall(r"\b\d{2}\.\d{2}\.\d{4}\b", text))
+    found.update(re.findall(r"\b\d{4}-\d{2}-\d{2}\b", text))
+    parsed = []
+    for item in found:
+        dt = None
+        for fmt in ("%d.%m.%Y", "%Y-%m-%d"):
+            try:
+                dt = datetime.strptime(item, fmt).date()
+                break
+            except ValueError:
+                pass
+        if not dt:
+            continue
+        if DATE_FROM and dt < datetime.strptime(DATE_FROM, "%Y-%m-%d").date():
+            continue
+        if DATE_TO and dt > datetime.strptime(DATE_TO, "%Y-%m-%d").date():
+            continue
+        parsed.append(dt.isoformat())
+    return sorted(set(parsed))
+
+
+def main() -> int:
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(locale="de-DE")
+        page = context.new_page()
+        page.set_default_timeout(30000)
+
+        page.goto(START_URL, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(1500)
+        print("URL after goto:", page.url)
+
+        try:
+            select_service_and_continue(page)
+            print("URL after Weiter:", page.url)
+        except Exception as exc:
+            print("ERROR:", exc)
+            page.screenshot(path="last_check.png", full_page=True)
+            browser.close()
+            raise
+
+        body_text = page.locator("body").inner_text()
+        print("TEXT_HEAD:", " ".join(body_text.split())[:350])
+        dates = extract_dates(body_text)
+        page.screenshot(path="last_check.png", full_page=True)
+        browser.close()
+
+    print(f"التواريخ الظاهرة {len(dates)} : {dates}")
+    if dates:
+        send_telegram(f"مواعيد متاحة ({SERVICE_TEXT}):\n" + "\n".join(dates))
+    elif TEST_NOTIFY:
+        send_telegram("Test KFZ Hannover Termin\nلا توجد مواعيد ضمن النطاق. التواريخ الظاهرة: []")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
