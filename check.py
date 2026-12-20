@@ -6,11 +6,20 @@ from urllib.parse import urljoin
 import requests
 from playwright.sync_api import sync_playwright
 
-RAW_START_URL = os.environ.get("START_URL", "https://termin.hannover.gov.de/").strip()
-if "uid=" in RAW_START_URL or "wsid=" in RAW_START_URL or "session_expired" in RAW_START_URL:
-    START_URL = "https://termin.hannover.gov.de/"
+KFZ_CALENDAR_ENTRY = "https://termin.hannover.gov.de/m/kfz/extern/calendar/?lang=de"
+PORTAL_URL = "https://hannover.gov.de/termine"
+
+RAW_START_URL = os.environ.get("START_URL", KFZ_CALENDAR_ENTRY).strip()
+if (
+    not RAW_START_URL
+    or "uid=" in RAW_START_URL
+    or "wsid=" in RAW_START_URL
+    or "session_expired" in RAW_START_URL
+    or RAW_START_URL.rstrip("/") == "https://termin.hannover.gov.de"
+):
+    START_URL = KFZ_CALENDAR_ENTRY
 else:
-    START_URL = RAW_START_URL or "https://termin.hannover.gov.de/"
+    START_URL = RAW_START_URL
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
@@ -29,31 +38,34 @@ def send_telegram(text: str) -> None:
     print(f"Telegram status={resp.status_code} body={resp.text}")
 
 
-def dump_kfz_links(page) -> list[str]:
+def find_booking_kfz_href(page) -> str | None:
     links = page.locator("a[href]")
-    found = []
-    for i in range(min(links.count(), 120)):
-        href = (links.nth(i).get_attribute("href") or "").strip()
-        txt = " ".join((links.nth(i).inner_text() or "").split())
-        full = urljoin(page.url, href) if href else ""
-        if any(k in full.lower() or k in txt.lower() for k in ("kfz", "zulassung", "termin")):
-            found.append(f"{txt} -> {full}")
-    print("CANDIDATE_LINKS:", found[:12])
-    return found
-
-
-def find_direct_kfz_href(page) -> str | None:
-    links = page.locator("a[href]")
-    for i in range(min(links.count(), 150)):
+    for i in range(min(links.count(), 200)):
         el = links.nth(i)
         href = (el.get_attribute("href") or "").strip()
         if not href or href.startswith("#") or href.startswith("javascript:"):
             continue
         full = urljoin(page.url, href)
         low = full.lower()
-        if "/kfz/" in low or "kfz-zulassung" in low or "zulassungsbehoerde" in low:
+        if "termin.hannover.gov.de" in low and "/kfz" in low and "session_expired" not in low:
             return full
     return None
+
+
+def dump_termin_links(page) -> None:
+    links = page.locator("a[href]")
+    found = []
+    for i in range(min(links.count(), 150)):
+        href = (links.nth(i).get_attribute("href") or "").strip()
+        txt = " ".join((links.nth(i).inner_text() or "").split())
+        full = urljoin(page.url, href) if href else ""
+        if "termin" in full.lower() or "termin" in txt.lower() or "kfz" in low_or(full, txt):
+            found.append(f"{txt[:50]} -> {full}")
+    print("TERMIN_LINKS:", found[:12])
+
+
+def low_or(a: str, b: str) -> str:
+    return (a + " " + b).lower()
 
 
 def recover_from_session_or_portal(page):
@@ -61,50 +73,67 @@ def recover_from_session_or_portal(page):
         body = page.locator("body").inner_text()
         url = page.url
 
-        if "/kfz/" in url.lower() and ("Auswahl der Dienstleistung" in body or SERVICE_TEXT in body):
+        if "termin.hannover.gov.de" in url.lower() and "/kfz" in url.lower() and (
+            "Auswahl der Dienstleistung" in body or SERVICE_TEXT in body
+        ):
             return page
 
         if "session_expired" in url or "Sitzung ist abgelaufen" in body:
-            print("Session expired -> clicking Neuen Termin buchen")
+            print("Session expired -> trying clean KFZ calendar entry")
             btn = page.locator(
                 'a:has-text("Neuen Termin buchen"), button:has-text("Neuen Termin buchen")'
             ).filter(visible=True).first
             if btn.count() > 0:
-                btn.click()
-                page.wait_for_load_state("domcontentloaded", timeout=30000)
+                href = btn.get_attribute("href")
+                if href and "kfz" in href.lower():
+                    page.goto(urljoin(url, href), wait_until="domcontentloaded", timeout=60000)
+                else:
+                    btn.click()
+                    page.wait_for_load_state("domcontentloaded", timeout=30000)
                 page.wait_for_timeout(1500)
                 continue
-            page.goto("https://hannover.gov.de/termine", wait_until="domcontentloaded", timeout=60000)
+            page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(1500)
             continue
 
-        direct_kfz = find_direct_kfz_href(page)
-        if direct_kfz:
-            print("Found direct KFZ link ->", direct_kfz)
-            page.goto(direct_kfz, wait_until="domcontentloaded", timeout=60000)
+        booking_href = find_booking_kfz_href(page)
+        if booking_href and booking_href != url:
+            print("Found KFZ booking link ->", booking_href)
+            page.goto(booking_href, wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(1500)
             continue
 
-        if "/buergeramt/" in url.lower():
-            print("Landed on Buergeramt instead of KFZ -> returning to portal")
-            dump_kfz_links(page)
-            page.goto("https://hannover.gov.de/termine", wait_until="domcontentloaded", timeout=60000)
+        # إذا كنا في صفحة المعلومات العامة للـ KFZ، ابحث عن زر/رابط حجز موعد أو ارجع لبوابة المواعيد
+        if "kfz-zulassungsbehoerde" in url.lower():
+            print("On info page -> searching Termin link or going to portal")
+            dump_termin_links(page)
+            tbtn = page.locator(
+                'a:has-text("Termin vereinbaren"), a:has-text("Termin buchen"), a:has-text("Online-Terminvergabe")'
+            ).filter(visible=True).first
+            if tbtn.count() > 0:
+                href = tbtn.get_attribute("href")
+                if href:
+                    page.goto(urljoin(url, href), wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(1500)
+                    continue
+            page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(1500)
             continue
 
-        if "KFZ-Zulassungsstelle" in body and "Termin buchen" in body:
-            print("On portal card -> entering KFZ-Zulassungsstelle")
-            dump_kfz_links(page)
-            card = page.locator("div, article, section, li").filter(
-                has_text=re.compile(r"KFZ-Zulassungsstelle|KFZ-Zulassungsbehörde", re.I)
+        # إذا كنا في بوابة المواعيد hannover.gov.de/termine، ابحث عن بطاقة KFZ فقط
+        if "hannover.gov.de/termine" in url.lower():
+            print("On portal -> searching KFZ card button")
+            dump_termin_links(page)
+            cards = page.locator("div, article, section, li").filter(
+                has_text=re.compile(r"KFZ-Zulassungsstelle|KFZ-Zulassungsbehörde|Kraftfahrzeugzulassungsbehörde", re.I)
             )
             btn = None
-            for idx in range(min(card.count(), 10)):
-                cand = card.nth(idx)
-                cand_txt = cand.inner_text() or ""
-                if "Bürgeramt" in cand_txt and "KFZ" not in cand_txt:
+            for idx in range(min(cards.count(), 12)):
+                cand = cards.nth(idx)
+                txt = cand.inner_text() or ""
+                if "Bürgeramt" in txt:
                     continue
-                b = cand.locator('a:has-text("Termin buchen"), button:has-text("Termin buchen")').filter(visible=True)
+                b = cand.locator('a:has-text("Termin"), button:has-text("Termin")').filter(visible=True)
                 if b.count() > 0:
                     btn = b.first
                     break
@@ -112,25 +141,12 @@ def recover_from_session_or_portal(page):
             if btn is not None:
                 href = btn.get_attribute("href")
                 if href and not href.startswith("#") and not href.startswith("javascript:"):
-                    page.goto(urljoin(page.url, href), wait_until="domcontentloaded", timeout=60000)
+                    page.goto(urljoin(url, href), wait_until="domcontentloaded", timeout=60000)
                     page.wait_for_timeout(1500)
                     continue
-
-                opened_new_page = None
-                try:
-                    with page.context.expect_page(timeout=5000) as new_page_info:
-                        btn.click()
-                    opened_new_page = new_page_info.value
-                except Exception:
-                    pass
-
-                if opened_new_page is not None:
-                    opened_new_page.wait_for_load_state("domcontentloaded", timeout=30000)
-                    opened_new_page.wait_for_timeout(1500)
-                    page = opened_new_page
-                else:
-                    page.wait_for_load_state("domcontentloaded", timeout=30000)
-                    page.wait_for_timeout(1500)
+                btn.click()
+                page.wait_for_load_state("domcontentloaded", timeout=30000)
+                page.wait_for_timeout(1500)
                 continue
 
         break
@@ -286,7 +302,7 @@ def main() -> int:
         browser.close()
 
     expired = "session_expired" in final_url or "Sitzung ist abgelaufen" in body_text
-    on_kfz = "/kfz/" in final_url.lower()
+    on_kfz = "termin.hannover.gov.de" in final_url.lower() and "/kfz" in final_url.lower()
     dates = [] if (expired or not on_kfz) else extract_dates(full_blob)
 
     print(f"التواريخ الظاهرة {len(dates)} : {dates}")
