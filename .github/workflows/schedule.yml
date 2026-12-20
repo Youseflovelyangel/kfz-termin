@@ -1,0 +1,35 @@
+name: Check KFZ Hannover Termin
+
+on:
+  schedule:
+    - cron: '0 */3 * * *'  # يشتغل تلقائياً كل 3 ساعات
+  workflow_dispatch:         # يسمح لك بتشغيله يدوياً بأي وقت للتجربة
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install playwright requests
+          playwright install chromium
+
+      - name: Run checker
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python check.py
+
+      - name: Upload screenshot for debugging
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-screenshot
+          path: last_check.png
