@@ -43,24 +43,21 @@ def dump_selects(page) -> None:
 
 
 def find_service_select(page):
-    # 1) ابحث عن عنصر نصي يطابق اسم الخدمة ثم خذ أقرب select في نفس الصف/الحاوية
     svc_loc = page.get_by_text(SERVICE_TEXT, exact=False)
     for i in range(min(svc_loc.count(), 10)):
         el = svc_loc.nth(i)
-        # تحقق من label[for]
         for_id = el.get_attribute("for")
         if for_id:
             by_for = page.locator(f"#{for_id}")
             if by_for.count() > 0:
                 return by_for.first
 
-        # ابحث في أقرب ancestor يحتوي على select واحد فقط
-        anc = el.locator("xpath=ancestor::*[self::tr or self::li or self::fieldset or self::div][count(.//select)=1]")
+        anc = el.locator(
+            "xpath=ancestor::*[self::tr or self::li or self::fieldset or self::div][count(.//select)=1]"
+        )
         if anc.count() > 0:
-            # خذ الأقرب (آخر واحد في التسلسل)
             return anc.last.locator("select").first
 
-    # 2) احتياطي XPath السابق
     target_box = page.locator(
         f'xpath=//*[contains(normalize-space(.), "{SERVICE_TEXT}")]'
         f'/ancestor::*[count(.//select)=1][1]//select[1]'
@@ -86,6 +83,26 @@ def pick_option_one(select_box) -> bool:
             select_box.select_option(value=val if val else None, label=lbl if not val else None)
             return True
     return False
+
+
+def collect_alerts(page) -> list[str]:
+    selectors = [
+        '[role="alert"]',
+        ".error",
+        ".alert",
+        ".errormsg",
+        ".validation",
+        ".ui-state-error",
+        ".message-error",
+    ]
+    found = []
+    for sel in selectors:
+        texts = page.locator(sel).all_inner_texts()
+        for t in texts:
+            cleaned = " ".join((t or "").split())
+            if cleaned and cleaned not in found:
+                found.append(cleaned)
+    return found
 
 
 def select_service_and_continue(page) -> None:
@@ -116,33 +133,44 @@ def select_service_and_continue(page) -> None:
 
     weiter = page.locator(
         'button:has-text("Weiter"), input[type="submit"][value*="Weiter"], a:has-text("Weiter")'
-    ).first
+    ).filter(visible=True).first
     weiter.wait_for(state="visible", timeout=15000)
     weiter.scroll_into_view_if_needed()
     print("Weiter disabled attr:", weiter.get_attribute("disabled"))
 
-    with page.expect_response(lambda r: r.status >= 200, timeout=15000) as resp_info:
-        weiter.click()
-    try:
-        resp = resp_info.value
-        print(f"Weiter response: status={resp.status} url={resp.url}")
-    except Exception:
-        pass
+    before_url = page.url
+    before_text = page.locator("body").inner_text()
 
-    try:
-        page.wait_for_function(
-            "() => !document.body.innerText.includes('Auswahl der Dienstleistung')",
-            timeout=15000,
-        )
-    except Exception:
-        print("WARN: Still on Auswahl der Dienstleistung after clicking Weiter")
-        alerts = page.locator('[role="alert"], .error, .alert, .errormsg, .validation').all_inner_texts()
-        alerts = [" ".join(a.split()) for a in alerts if a and a.strip()]
+    weiter.click()
+
+    changed = False
+    for _ in range(20):
+        page.wait_for_timeout(1000)
+        cur_url = page.url
+        cur_text = page.locator("body").inner_text()
+        if cur_url != before_url or (
+            "Auswahl der Dienstleistung" not in cur_text and cur_text != before_text
+        ):
+            changed = True
+            break
+
+    if not changed:
+        print("WARN: Still on Auswahl der Dienstleistung after clicking Weiter; trying fallback click.")
+        try:
+            weiter.click(force=True)
+            page.wait_for_timeout(3000)
+        except Exception as exc:
+            print("Fallback click error:", exc)
+
+        alerts = collect_alerts(page)
         if alerts:
             print("PAGE_ALERTS:", alerts[:5])
 
-    page.wait_for_load_state("networkidle", timeout=30000)
-    page.wait_for_timeout(1500)
+    try:
+        page.wait_for_load_state("networkidle", timeout=15000)
+    except Exception:
+        pass
+    page.wait_for_timeout(1000)
 
 
 def extract_dates(text: str) -> list[str]:
