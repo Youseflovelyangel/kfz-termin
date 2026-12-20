@@ -71,7 +71,9 @@ def main() -> None:
     visible_dates = sorted(set(re.findall(r"\b\d{2}\.\d{2}\.\d{4}\b", body_text)))
     found_dates = [d for d in visible_dates if is_in_range(d)]
 
-    print(f"{found_dates} : لا توجد مواعيد ضمن النطاق. التواريخ الظاهرة {len(visible_dates)} -> {visible_dates[:15]}")
+    print(
+        f"{found_dates} : لا توجد مواعيد ضمن النطاق. التواريخ الظاهرة {len(visible_dates)} -> {visible_dates[:15]}"
+    )
 
     if found_dates:
         msg = (
@@ -82,7 +84,7 @@ def main() -> None:
         send_telegram(msg)
     elif TEST_NOTIFY:
         msg = (
-            f"Test KFZ Hannover Termin\n"
+            "Test KFZ Hannover Termin\n"
             f"لا توجد مواعيد ضمن النطاق. التواريخ الظاهرة: {visible_dates[:10]}"
         )
         send_telegram(msg)
