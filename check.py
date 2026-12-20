@@ -42,6 +42,34 @@ def dump_selects(page) -> None:
         print(f"  select[{idx}] id={sid} name={sname} near={near}")
 
 
+def find_service_select(page):
+    # 1) ابحث عن عنصر نصي يطابق اسم الخدمة ثم خذ أقرب select في نفس الصف/الحاوية
+    svc_loc = page.get_by_text(SERVICE_TEXT, exact=False)
+    for i in range(min(svc_loc.count(), 10)):
+        el = svc_loc.nth(i)
+        # تحقق من label[for]
+        for_id = el.get_attribute("for")
+        if for_id:
+            by_for = page.locator(f"#{for_id}")
+            if by_for.count() > 0:
+                return by_for.first
+
+        # ابحث في أقرب ancestor يحتوي على select واحد فقط
+        anc = el.locator("xpath=ancestor::*[self::tr or self::li or self::fieldset or self::div][count(.//select)=1]")
+        if anc.count() > 0:
+            # خذ الأقرب (آخر واحد في التسلسل)
+            return anc.last.locator("select").first
+
+    # 2) احتياطي XPath السابق
+    target_box = page.locator(
+        f'xpath=//*[contains(normalize-space(.), "{SERVICE_TEXT}")]'
+        f'/ancestor::*[count(.//select)=1][1]//select[1]'
+    )
+    if target_box.count() > 0:
+        return target_box.first
+    return None
+
+
 def pick_option_one(select_box) -> bool:
     for opt in ("1", 1):
         try:
@@ -68,28 +96,11 @@ def select_service_and_continue(page) -> None:
 
     dump_selects(page)
 
-    target_box = page.locator(
-        f'xpath=//*[contains(normalize-space(.), "{SERVICE_TEXT}")]'
-        f'/ancestor::*[count(.//select)=1][1]//select[1]'
-    )
+    select_box = find_service_select(page)
+    if select_box is None:
+        raise RuntimeError(f"Could not find exact select for {SERVICE_TEXT}")
 
-    if target_box.count() > 0:
-        select_box = target_box.first
-    else:
-        candidates = page.locator("tr, li, article, section, div, label").filter(has_text=SERVICE_TEXT)
-        select_box = None
-        best_len = 10**9
-        for i in range(min(candidates.count(), 100)):
-            cand = candidates.nth(i)
-            s = cand.locator("select")
-            if s.count() == 1:
-                tlen = len(" ".join((cand.inner_text() or "").split()))
-                if tlen < best_len:
-                    best_len = tlen
-                    select_box = s.first
-        if select_box is None:
-            raise RuntimeError(f"Could not find exact select for {SERVICE_TEXT}")
-
+    print("Chosen select id:", select_box.get_attribute("id"))
     select_box.scroll_into_view_if_needed()
     if not pick_option_one(select_box):
         raise RuntimeError(f"Could not select 1 for {SERVICE_TEXT}")
@@ -109,7 +120,14 @@ def select_service_and_continue(page) -> None:
     weiter.wait_for(state="visible", timeout=15000)
     weiter.scroll_into_view_if_needed()
     print("Weiter disabled attr:", weiter.get_attribute("disabled"))
-    weiter.click()
+
+    with page.expect_response(lambda r: r.status >= 200, timeout=15000) as resp_info:
+        weiter.click()
+    try:
+        resp = resp_info.value
+        print(f"Weiter response: status={resp.status} url={resp.url}")
+    except Exception:
+        pass
 
     try:
         page.wait_for_function(
@@ -118,6 +136,10 @@ def select_service_and_continue(page) -> None:
         )
     except Exception:
         print("WARN: Still on Auswahl der Dienstleistung after clicking Weiter")
+        alerts = page.locator('[role="alert"], .error, .alert, .errormsg, .validation').all_inner_texts()
+        alerts = [" ".join(a.split()) for a in alerts if a and a.strip()]
+        if alerts:
+            print("PAGE_ALERTS:", alerts[:5])
 
     page.wait_for_load_state("networkidle", timeout=30000)
     page.wait_for_timeout(1500)
