@@ -7,7 +7,6 @@ import requests
 from playwright.sync_api import sync_playwright
 
 RAW_START_URL = os.environ.get("START_URL", "https://termin.hannover.gov.de/").strip()
-# تجاهل أي رابط جلسة قديم يحتوي على uid أو wsid حتى لا يبدأ بـ session_expired
 if "uid=" in RAW_START_URL or "wsid=" in RAW_START_URL or "session_expired" in RAW_START_URL:
     START_URL = "https://termin.hannover.gov.de/"
 else:
@@ -30,12 +29,39 @@ def send_telegram(text: str) -> None:
     print(f"Telegram status={resp.status_code} body={resp.text}")
 
 
+def dump_kfz_links(page) -> list[str]:
+    links = page.locator("a[href]")
+    found = []
+    for i in range(min(links.count(), 120)):
+        href = (links.nth(i).get_attribute("href") or "").strip()
+        txt = " ".join((links.nth(i).inner_text() or "").split())
+        full = urljoin(page.url, href) if href else ""
+        if any(k in full.lower() or k in txt.lower() for k in ("kfz", "zulassung", "termin")):
+            found.append(f"{txt} -> {full}")
+    print("CANDIDATE_LINKS:", found[:12])
+    return found
+
+
+def find_direct_kfz_href(page) -> str | None:
+    links = page.locator("a[href]")
+    for i in range(min(links.count(), 150)):
+        el = links.nth(i)
+        href = (el.get_attribute("href") or "").strip()
+        if not href or href.startswith("#") or href.startswith("javascript:"):
+            continue
+        full = urljoin(page.url, href)
+        low = full.lower()
+        if "/kfz/" in low or "kfz-zulassung" in low or "zulassungsbehoerde" in low:
+            return full
+    return None
+
+
 def recover_from_session_or_portal(page):
-    for _ in range(4):
+    for attempt in range(5):
         body = page.locator("body").inner_text()
         url = page.url
 
-        if "Auswahl der Dienstleistung" in body or SERVICE_TEXT in body:
+        if "/kfz/" in url.lower() and ("Auswahl der Dienstleistung" in body or SERVICE_TEXT in body):
             return page
 
         if "session_expired" in url or "Sitzung ist abgelaufen" in body:
@@ -48,40 +74,64 @@ def recover_from_session_or_portal(page):
                 page.wait_for_load_state("domcontentloaded", timeout=30000)
                 page.wait_for_timeout(1500)
                 continue
-            page.goto("https://termin.hannover.gov.de/", wait_until="domcontentloaded", timeout=60000)
+            page.goto("https://hannover.gov.de/termine", wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(1500)
+            continue
+
+        direct_kfz = find_direct_kfz_href(page)
+        if direct_kfz:
+            print("Found direct KFZ link ->", direct_kfz)
+            page.goto(direct_kfz, wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(1500)
+            continue
+
+        if "/buergeramt/" in url.lower():
+            print("Landed on Buergeramt instead of KFZ -> returning to portal")
+            dump_kfz_links(page)
+            page.goto("https://hannover.gov.de/termine", wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(1500)
             continue
 
         if "KFZ-Zulassungsstelle" in body and "Termin buchen" in body:
             print("On portal card -> entering KFZ-Zulassungsstelle")
-            card = page.locator("div, article, section").filter(has_text="KFZ-Zulassungsstelle").first
-            btn = card.locator('a:has-text("Termin buchen"), button:has-text("Termin buchen")').filter(visible=True).first
-            if btn.count() == 0:
-                btn = page.locator('a:has-text("Termin buchen"), button:has-text("Termin buchen")').filter(visible=True).first
+            dump_kfz_links(page)
+            card = page.locator("div, article, section, li").filter(
+                has_text=re.compile(r"KFZ-Zulassungsstelle|KFZ-Zulassungsbehörde", re.I)
+            )
+            btn = None
+            for idx in range(min(card.count(), 10)):
+                cand = card.nth(idx)
+                cand_txt = cand.inner_text() or ""
+                if "Bürgeramt" in cand_txt and "KFZ" not in cand_txt:
+                    continue
+                b = cand.locator('a:has-text("Termin buchen"), button:has-text("Termin buchen")').filter(visible=True)
+                if b.count() > 0:
+                    btn = b.first
+                    break
 
-            href = btn.get_attribute("href") if btn.count() > 0 else None
-            if href and not href.startswith("#") and not href.startswith("javascript:"):
-                target_url = urljoin(page.url, href)
-                page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
-                page.wait_for_timeout(1500)
+            if btn is not None:
+                href = btn.get_attribute("href")
+                if href and not href.startswith("#") and not href.startswith("javascript:"):
+                    page.goto(urljoin(page.url, href), wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(1500)
+                    continue
+
+                opened_new_page = None
+                try:
+                    with page.context.expect_page(timeout=5000) as new_page_info:
+                        btn.click()
+                    opened_new_page = new_page_info.value
+                except Exception:
+                    pass
+
+                if opened_new_page is not None:
+                    opened_new_page.wait_for_load_state("domcontentloaded", timeout=30000)
+                    opened_new_page.wait_for_timeout(1500)
+                    page = opened_new_page
+                else:
+                    page.wait_for_load_state("domcontentloaded", timeout=30000)
+                    page.wait_for_timeout(1500)
                 continue
-
-            opened_new_page = None
-            try:
-                with page.context.expect_page(timeout=5000) as new_page_info:
-                    btn.click()
-                opened_new_page = new_page_info.value
-            except Exception:
-                pass
-
-            if opened_new_page is not None:
-                opened_new_page.wait_for_load_state("domcontentloaded", timeout=30000)
-                opened_new_page.wait_for_timeout(1500)
-                page = opened_new_page
-            else:
-                page.wait_for_load_state("domcontentloaded", timeout=30000)
-                page.wait_for_timeout(1500)
-            continue
 
         break
     return page
@@ -236,13 +286,16 @@ def main() -> int:
         browser.close()
 
     expired = "session_expired" in final_url or "Sitzung ist abgelaufen" in body_text
-    dates = [] if expired else extract_dates(full_blob)
+    on_kfz = "/kfz/" in final_url.lower()
+    dates = [] if (expired or not on_kfz) else extract_dates(full_blob)
 
     print(f"التواريخ الظاهرة {len(dates)} : {dates}")
     if dates:
         send_telegram(f"مواعيد متاحة ({SERVICE_TEXT}):\n" + "\n".join(dates))
     elif expired:
         print("Skipped Telegram alert because session expired.")
+    elif not on_kfz:
+        print("Skipped Telegram alert because final URL is not KFZ.")
     elif TEST_NOTIFY:
         send_telegram("Test KFZ Hannover Termin\nلا توجد مواعيد ضمن النطاق. التواريخ الظاهرة: []")
     return 0
