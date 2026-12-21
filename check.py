@@ -143,7 +143,10 @@ def find_portal_kfz_href(page) -> str | None:
                 low = full.lower().rstrip("/")
                 if any(bad in low for bad in ("buergeramt", "fahrerlaubnis", "standesamt", "gewerbe")):
                     continue
-                if "termin.hannover-stadt.de/kfz" in low or "termin.hannover.gov.de" in low and "/kfz" in low:
+                if (
+                    "termin.hannover-stadt.de/kfz" in low
+                    or ("termin.hannover.gov.de" in low and "/kfz" in low)
+                ):
                     found.append(full)
         except Exception:
             pass
@@ -186,4 +189,74 @@ def find_service_select_in_frame(frame):
     for i in range(min(svc_loc.count(), 12)):
         el = svc_loc.nth(i)
         anc = el.locator(
-            "xpath=ancestor
+            "xpath=ancestor::*[self::tr or self::li or self::fieldset or self::div]"
+            "[count(.//select)=1]"
+        )
+        if anc.count() > 0:
+            return anc.last.locator("select").first
+
+    return None
+
+
+def pick_option_one(select_box) -> bool:
+    for val in ("1", "01"):
+        try:
+            select_box.select_option(value=val)
+            return True
+        except Exception:
+            pass
+
+    options = select_box.locator("option")
+    for j in range(options.count()):
+        val = (options.nth(j).get_attribute("value") or "").strip()
+        lbl = (options.nth(j).inner_text() or "").strip()
+        if val == "1" or lbl == "1" or lbl.startswith("1 "):
+            select_box.select_option(
+                value=val if val else None,
+                label=lbl if not val else None,
+            )
+            return True
+    return False
+
+
+def wait_for_calendar_step(frame, timeout_ms: int = 15000) -> bool:
+    elapsed = 0
+    step = 500
+    while elapsed < timeout_ms:
+        try:
+            txt = frame.locator("body").inner_text()
+            if (
+                "Auswahl des Termins" in txt
+                or "Tage mit verfügbaren Terminen" in txt
+                or "Keine freien Termine" in txt
+            ):
+                return True
+        except Exception:
+            pass
+        frame.wait_for_timeout(step)
+        elapsed += step
+    return False
+
+
+def select_service_and_continue(page) -> None:
+    target_frame = None
+    select_box = None
+
+    for frame in page.frames:
+        try:
+            txt = frame.locator("body").inner_text()
+        except Exception:
+            continue
+        if SERVICE_TEXT in txt:
+            target_frame = frame
+            select_box = find_service_select_in_frame(frame)
+            if select_box is not None:
+                break
+
+    if target_frame is None or select_box is None:
+        print("WARN: SERVICE_TEXT or select not found.")
+        return
+
+    dismiss_cookie_or_consent_if_present(page)
+    sel_id = select_box.get_attribute("id")
+    print("Chosen select id
