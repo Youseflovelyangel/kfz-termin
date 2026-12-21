@@ -259,4 +259,198 @@ def select_service_and_continue(page) -> None:
 
     dismiss_cookie_or_consent_if_present(page)
     sel_id = select_box.get_attribute("id")
-    print("Chosen select id
+    print("Chosen select id:", sel_id)
+    select_box.scroll_into_view_if_needed()
+
+    if not pick_option_one(select_box):
+        print("WARN: Could not select 1 for SERVICE_TEXT.")
+        return
+
+    select_box.dispatch_event("change")
+    select_box.evaluate("el => el.dispatchEvent(new Event('input', { bubbles: true }))")
+    page.wait_for_timeout(1500)
+    print("Selected value after change:", select_box.input_value())
+
+    weiter_candidates = target_frame.locator(
+        'button:has-text("Weiter"), input[type="submit"][value*="Weiter"], '
+        'input[type="button"][value*="Weiter"], a:has-text("Weiter")'
+    ).filter(visible=True)
+
+    if weiter_candidates.count() == 0:
+        print("WARN: Weiter button not found.")
+        return
+
+    for idx in range(weiter_candidates.count()):
+        btn = weiter_candidates.nth(idx)
+        btn.scroll_into_view_if_needed()
+        try:
+            if btn.evaluate("el => el.tagName") != "A" and btn.is_disabled():
+                print(f"Weiter[{idx}] is disabled, skipping")
+                continue
+            btn.click(timeout=10000)
+        except Exception as exc:
+            print(f"Weiter[{idx}] click err:", exc)
+            continue
+
+        if wait_for_calendar_step(target_frame, timeout_ms=15000):
+            print(f"REACHED_CALENDAR via button[{idx}]")
+            return
+
+    print("WARN: Did not reach Auswahl des Termins after Weiter.")
+
+
+def collect_visible_text(page) -> str:
+    chunks = []
+    for frame in page.frames:
+        try:
+            chunks.append(frame.locator("body").inner_text())
+        except Exception:
+            pass
+    return "\n".join(chunks)
+
+
+def extract_dates(visible_text: str) -> list[str]:
+    found = set(re.findall(r"\b\d{2}\.\d{2}\.\d{4}\b", visible_text))
+    found.update(re.findall(r"\b\d{4}-\d{2}-\d{2}\b", visible_text))
+    parsed = []
+    for item in found:
+        dt = None
+        for fmt in ("%d.%m.%Y", "%Y-%m-%d"):
+            try:
+                dt = datetime.strptime(item, fmt).date()
+                break
+            except ValueError:
+                pass
+        if not dt:
+            continue
+        if DATE_FROM_DT and dt < DATE_FROM_DT:
+            continue
+        if DATE_TO_DT and dt > DATE_TO_DT:
+            continue
+        parsed.append(dt.isoformat())
+    return sorted(set(parsed))
+
+
+def run_once(use_portal_href: bool = True) -> tuple[str, str, str]:
+    final_url = ""
+    body_text = ""
+    visible_blob = ""
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(locale="de-DE")
+        page = context.new_page()
+        page.set_default_timeout(25000)
+
+        try:
+            active_page = open_kfz_booking(page, use_portal_href=use_portal_href)
+            print("URL after entry:", active_page.url)
+
+            body_check = ""
+            try:
+                body_check = active_page.locator("body").inner_text()
+            except Exception:
+                pass
+
+            if is_buergeramt_page(active_page.url, body_check):
+                print("Redirected to Bürgeramt -> forcing direct KFZ URL")
+                safe_goto(active_page, KFZ_BOOKING_URL, timeout_ms=40000)
+                print("URL after direct KFZ:", active_page.url)
+
+            select_service_and_continue(active_page)
+            print("URL after Weiter:", active_page.url)
+
+            final_url = active_page.url
+            try:
+                body_text = active_page.locator("body").inner_text()
+            except Exception:
+                body_text = ""
+            visible_blob = collect_visible_text(active_page)
+            try:
+                print("PAGE_TITLE:", active_page.title())
+            except Exception:
+                pass
+            print("TEXT_HEAD:", " ".join(body_text.split())[:400])
+        finally:
+            try:
+                page.screenshot(
+                    path="last_check.png",
+                    full_page=False,
+                    animations="disabled",
+                    timeout=10000,
+                )
+            except Exception as exc:
+                print("Screenshot failed:", exc)
+            browser.close()
+
+    return final_url, body_text, visible_blob
+
+
+def main() -> int:
+    final_url, body_text, visible_blob = run_once(use_portal_href=True)
+
+    expired = "session_expired" in final_url or "Sitzung ist abgelaufen" in body_text
+    not_found = is_404_page(final_url, body_text)
+    on_kfz = is_kfz_booking_page(final_url, visible_blob)
+    on_calendar = (
+        "Auswahl des Termins" in visible_blob
+        or "Tage mit verfügbaren Terminen" in visible_blob
+    )
+
+    if expired or not on_kfz or not on_calendar:
+        print("Retrying once with direct KFZ booking URL...")
+        final_url, body_text, visible_blob = run_once(use_portal_href=False)
+        expired = "session_expired" in final_url or "Sitzung ist abgelaufen" in body_text
+        not_found = is_404_page(final_url, body_text)
+        on_kfz = is_kfz_booking_page(final_url, visible_blob)
+        on_calendar = (
+            "Auswahl des Termins" in visible_blob
+            or "Tage mit verfügbaren Terminen" in visible_blob
+        )
+
+    if expired:
+        print("Skipped Telegram alert because session expired.")
+        return 0
+    if not_found:
+        print("Skipped Telegram alert because page returned 404.")
+        return 0
+    if not on_kfz:
+        print("Skipped Telegram alert because final URL is not KFZ booking.")
+        return 0
+    if not on_calendar:
+        print("Skipped Telegram alert because calendar step was not reached.")
+        return 0
+
+    dates = extract_dates(visible_blob)
+    prev_dates = load_previous_dates()
+    print(f"التواريخ الظاهرة {len(dates)} : {dates} | السابقة: {prev_dates}")
+
+    if dates:
+        new_dates = [d for d in dates if d not in prev_dates]
+        if new_dates or TEST_NOTIFY:
+            msg = (
+                f"{SERVICE_TEXT}\n"
+                f"مواعيد متاحة ضمن النطاق:\n"
+                + "\n".join(dates)
+            )
+            if send_telegram(msg):
+                save_current_dates(dates)
+            else:
+                print("ERROR: Telegram send failed for dates.")
+        else:
+            print("No new dates compared to previous run; skipping Telegram alert.")
+            save_current_dates(dates)
+    else:
+        if prev_dates:
+            save_current_dates([])
+        if TEST_NOTIFY:
+            send_telegram(
+                f"{SERVICE_TEXT}\n"
+                f"لا توجد مواعيد متاحة بين {DATE_FROM} و {DATE_TO}."
+            )
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
