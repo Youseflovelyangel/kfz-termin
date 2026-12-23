@@ -46,7 +46,7 @@ jobs:
           START_URL: "https://hannover.gov.de/termine"
           SERVICE_TEXT: "Erstzulassung eines Neufahrzeugs"
           DATE_FROM: "2026-12-29"
-          DATE_TO: "2027-1-5"
+          DATE_TO: "2027-1-7"
           TEST_NOTIFY: ${{ github.event_name == 'schedule' && '1' || '0' }}
         run: python check.py
 
