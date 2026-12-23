@@ -1,8 +1,10 @@
 name: KFZ Termin Checker
 
 on:
-#  schedule:
-#    - cron: "*/30 * * * *"
+  schedule:
+  
+   - cron: "*/30 * * * *"
+   
   workflow_dispatch:
 
 concurrency:
@@ -43,8 +45,8 @@ jobs:
           CHAT_ID: ${{ secrets.CHAT_ID }}
           START_URL: "https://hannover.gov.de/termine"
           SERVICE_TEXT: "Erstzulassung eines Neufahrzeugs"
-          DATE_FROM: "2026-12-21"
-          DATE_TO: "2027-1-15"
+          DATE_FROM: "2026-12-29"
+          DATE_TO: "2027-1-5"
           TEST_NOTIFY: ${{ github.event_name == 'schedule' && '1' || '0' }}
         run: python check.py
 
