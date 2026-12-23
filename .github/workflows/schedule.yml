@@ -1,8 +1,8 @@
 name: KFZ Termin Checker
 
 on:
-  schedule:
-    - cron: "*/30 * * * *"
+#  schedule:
+#    - cron: "*/30 * * * *"
   workflow_dispatch:
 
 concurrency:
