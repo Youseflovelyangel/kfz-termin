@@ -1,9 +1,9 @@
 name: KFZ Termin Checker
 
 on:
-  schedule:
+#  schedule:
   
-   - cron: "7/37 * * * *"
+#    - cron: "7/37 * * * *"
    
   workflow_dispatch:
 
