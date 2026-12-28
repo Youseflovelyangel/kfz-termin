@@ -92,35 +92,4 @@ def send_telegram(text: str) -> bool:
             },
             timeout=20,
         )
-        print(f"Telegram status={resp.status_code} body={resp.text[:300]}")
-        return resp.ok
-    except Exception as exc:
-        print("Telegram request failed:", exc)
-        return False
-
-
-def is_404_page(url: str, body: str) -> bool:
-    u = (url or "").lower()
-    b = (body or "").lower()
-    return "not_found" in u or "fehler 404" in b or "seite nicht gefunden" in b
-
-
-def is_buergeramt_page(url: str, body: str) -> bool:
-    u = (url or "").lower()
-    b = (body or "").lower()
-    return "/buergeramt" in u or "bürgerämter" in b
-
-
-def is_kfz_booking_page(url: str, body: str) -> bool:
-    u = (url or "").lower()
-    b = (body or "").lower()
-    if is_buergeramt_page(url, body) or is_404_page(url, body):
-        return False
-    on_domain = "termin.hannover-stadt.de" in u or "termin.hannover.gov.de" in u
-    return on_domain and ("/kfz" in u or "kfz-zulassungsbehörde" in b)
-
-
-def safe_goto(page, url: str, timeout_ms: int = 35000) -> bool:
-    try:
-        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-        page.wait_for_timeout(
+        print(f"Telegram status={resp.status_code} body
